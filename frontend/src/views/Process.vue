@@ -246,7 +246,7 @@
               <div class="detail-section">
                 <div class="detail-label">Description</div>
                 <div class="detail-content">
-                  After uploading documents, LLM analyzes the content and automatically generates an ontology structure suitable for knowledge graph simulation (entity types + relationship types)
+                  For documents, the backend analyzes extracted text and generates ontology with the LLM. For structured JSON graph input, it validates the uploaded graph and derives ontology directly from the provided nodes and relationships.
                 </div>
               </div>
               
@@ -274,10 +274,10 @@
               </div>
               
               <div class="detail-section" v-if="projectData?.ontology">
-                <div class="detail-label">Generated Relationship Types ({{ projectData.ontology.relation_types?.length || 0 }})</div>
+                <div class="detail-label">Generated Relationship Types ({{ projectData.ontology.edge_types?.length || projectData.ontology.relation_types?.length || 0 }})</div>
                 <div class="relation-list">
                   <div 
-                    v-for="(rel, idx) in projectData.ontology.relation_types?.slice(0, 5) || []" 
+                    v-for="(rel, idx) in projectData.ontology.edge_types?.slice(0, 5) || projectData.ontology.relation_types?.slice(0, 5) || []" 
                     :key="idx"
                     class="relation-item"
                   >
@@ -287,8 +287,8 @@
                     <span class="rel-arrow">→</span>
                     <span class="rel-target">{{ rel.target_type }}</span>
                   </div>
-                  <div v-if="(projectData.ontology.relation_types?.length || 0) > 5" class="relation-more">
-                    +{{ projectData.ontology.relation_types.length - 5 }} more relationships...
+                  <div v-if="(projectData.ontology.edge_types?.length || projectData.ontology.relation_types?.length || 0) > 5" class="relation-more">
+                    +{{ (projectData.ontology.edge_types?.length || projectData.ontology.relation_types?.length || 0) - 5 }} more relationships...
                   </div>
                 </div>
               </div>
@@ -577,7 +577,7 @@ const handleNewProject = async () => {
   try {
     loading.value = true
     currentPhase.value = 0 // Ontology generation phase
-    ontologyProgress.value = { message: 'Uploading files and analyzing documents...' }
+    ontologyProgress.value = { message: 'Uploading files and preparing graph input...' }
 
     // Build FormData
     const formDataObj = new FormData()

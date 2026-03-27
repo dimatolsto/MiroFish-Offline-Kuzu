@@ -23,6 +23,12 @@ class ProjectStatus(str, Enum):
     FAILED = "failed"                # Failed
 
 
+class ProjectInputMode(str, Enum):
+    """Project input mode"""
+    UNSTRUCTURED = "unstructured"
+    STRUCTURED_GRAPH = "structured_graph"
+
+
 @dataclass
 class Project:
     """Project data model"""
@@ -34,6 +40,8 @@ class Project:
 
     # File information
     files: List[Dict[str, str]] = field(default_factory=list)  # [{filename, path, size}]
+    input_mode: ProjectInputMode = ProjectInputMode.UNSTRUCTURED
+    structured_graph_filename: Optional[str] = None
     total_text_length: int = 0
 
     # Ontology information (populated after interface 1 generates)
@@ -61,6 +69,8 @@ class Project:
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "files": self.files,
+            "input_mode": self.input_mode.value if isinstance(self.input_mode, ProjectInputMode) else self.input_mode,
+            "structured_graph_filename": self.structured_graph_filename,
             "total_text_length": self.total_text_length,
             "ontology": self.ontology,
             "analysis_summary": self.analysis_summary,
@@ -78,6 +88,10 @@ class Project:
         status = data.get('status', 'created')
         if isinstance(status, str):
             status = ProjectStatus(status)
+
+        input_mode = data.get('input_mode', ProjectInputMode.UNSTRUCTURED.value)
+        if isinstance(input_mode, str):
+            input_mode = ProjectInputMode(input_mode)
         
         return cls(
             project_id=data['project_id'],
@@ -86,6 +100,8 @@ class Project:
             created_at=data.get('created_at', ''),
             updated_at=data.get('updated_at', ''),
             files=data.get('files', []),
+            input_mode=input_mode,
+            structured_graph_filename=data.get('structured_graph_filename'),
             total_text_length=data.get('total_text_length', 0),
             ontology=data.get('ontology'),
             analysis_summary=data.get('analysis_summary'),
@@ -128,6 +144,11 @@ class ProjectManager:
     def _get_project_text_path(cls, project_id: str) -> str:
         """Get project extracted text storage path"""
         return os.path.join(cls._get_project_dir(project_id), 'extracted_text.txt')
+
+    @classmethod
+    def _get_project_structured_graph_path(cls, project_id: str) -> str:
+        """Get normalized structured graph storage path"""
+        return os.path.join(cls._get_project_dir(project_id), 'structured_graph.json')
 
     @classmethod
     def create_project(cls, name: str = "Unnamed Project") -> Project:
@@ -290,6 +311,23 @@ class ProjectManager:
             return f.read()
 
     @classmethod
+    def save_structured_graph(cls, project_id: str, payload: Dict[str, Any]) -> None:
+        """Save normalized structured graph payload"""
+        graph_path = cls._get_project_structured_graph_path(project_id)
+        with open(graph_path, 'w', encoding='utf-8') as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+
+    @classmethod
+    def get_structured_graph(cls, project_id: str) -> Optional[Dict[str, Any]]:
+        """Load normalized structured graph payload"""
+        graph_path = cls._get_project_structured_graph_path(project_id)
+        if not os.path.exists(graph_path):
+            return None
+
+        with open(graph_path, 'r', encoding='utf-8') as f:
+            return json.load(f)
+
+    @classmethod
     def get_project_files(cls, project_id: str) -> List[str]:
         """Get all project file paths"""
         files_dir = cls._get_project_files_dir(project_id)
@@ -302,4 +340,3 @@ class ProjectManager:
             for f in os.listdir(files_dir)
             if os.path.isfile(os.path.join(files_dir, f))
         ]
-

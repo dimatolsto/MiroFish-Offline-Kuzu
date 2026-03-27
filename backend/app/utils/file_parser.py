@@ -3,6 +3,7 @@ File Parser Utility
 Supports text extraction from PDF, Markdown, TXT files
 """
 
+import json
 import os
 from pathlib import Path
 from typing import List, Optional
@@ -61,7 +62,7 @@ def _read_text_with_fallback(file_path: str) -> str:
 class FileParser:
     """File Parser"""
 
-    SUPPORTED_EXTENSIONS = {'.pdf', '.md', '.markdown', '.txt'}
+    SUPPORTED_EXTENSIONS = {'.pdf', '.md', '.markdown', '.txt', '.json'}
 
     @classmethod
     def extract_text(cls, file_path: str) -> str:
@@ -90,6 +91,8 @@ class FileParser:
             return cls._extract_from_md(file_path)
         elif suffix == '.txt':
             return cls._extract_from_txt(file_path)
+        elif suffix == '.json':
+            return cls._extract_from_json(file_path)
 
         raise ValueError(f"Cannot handle file format: {suffix}")
 
@@ -119,6 +122,17 @@ class FileParser:
     def _extract_from_txt(file_path: str) -> str:
         """Extract text from TXT with automatic encoding detection"""
         return _read_text_with_fallback(file_path)
+
+    @staticmethod
+    def _extract_from_json(file_path: str) -> str:
+        """Return JSON file as decoded text"""
+        return _read_text_with_fallback(file_path)
+
+    @staticmethod
+    def load_json(file_path: str):
+        """Load JSON file with fallback text decoding"""
+        text = _read_text_with_fallback(file_path)
+        return json.loads(text)
 
     @classmethod
     def extract_from_multiple(cls, file_paths: List[str]) -> str:
@@ -186,4 +200,3 @@ def split_text_into_chunks(
         start = end - overlap if end < len(text) else len(text)
 
     return chunks
-

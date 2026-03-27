@@ -515,6 +515,138 @@ class KuzuStorage(GraphStorage):
                 progress_callback((idx + 1) / total)
         return episode_ids
 
+    def import_graph_data(
+        self,
+        graph_id: str,
+        payload: Dict[str, Any],
+        progress_callback: Optional[Callable] = None,
+    ) -> Dict[str, int]:
+        nodes = payload.get("nodes", [])
+        edges = payload.get("edges", [])
+        total_steps = max(len(nodes) + len(edges), 1)
+
+        node_texts = []
+        for node in nodes:
+            label = next((label for label in node.get("labels", []) if label != "Entity"), "Entity")
+            summary = str(node.get("summary") or "").strip()
+            text = f"{node.get('name', '')} ({label}) {summary}".strip()
+            node_texts.append(text)
+
+        edge_texts = []
+        for edge in edges:
+            fact = str(edge.get("fact") or "").strip()
+            if not fact:
+                fact = (
+                    f"{edge.get('source_node_uuid', '')} "
+                    f"{edge.get('name', 'RELATED_TO')} "
+                    f"{edge.get('target_node_uuid', '')}"
+                ).strip()
+            edge_texts.append(fact)
+
+        embeddings: List[List[float]] = []
+        all_texts = node_texts + edge_texts
+        if all_texts:
+            try:
+                embeddings = self._embedding.embed_batch(all_texts)
+            except Exception as exc:
+                logger.warning("Embedding failed in import_graph_data, using empty vectors: %s", exc)
+                embeddings = [[] for _ in all_texts]
+
+        node_embeddings = embeddings[: len(nodes)]
+        edge_embeddings = embeddings[len(nodes) :]
+
+        with self._write_lock:
+            for idx, node in enumerate(nodes):
+                labels = node.get("labels", [])
+                entity_type = next((label for label in labels if label != "Entity"), "Entity")
+                node_uuid = str(node["uuid"])
+                entity_key = f"{graph_id}|{node_uuid}"
+                self._execute(
+                    """
+                    MERGE (n:Entity {entity_key: $entity_key})
+                    SET
+                        n.uuid=$uuid,
+                        n.graph_id=$graph_id,
+                        n.name=$name,
+                        n.name_lower=$name_lower,
+                        n.entity_type=$entity_type,
+                        n.summary=$summary,
+                        n.attributes_json=$attributes_json,
+                        n.embedding_json=$embedding_json,
+                        n.created_at=$created_at
+                    """,
+                    {
+                        "entity_key": entity_key,
+                        "uuid": node_uuid,
+                        "graph_id": graph_id,
+                        "name": node.get("name", ""),
+                        "name_lower": str(node.get("name", "")).lower(),
+                        "entity_type": entity_type,
+                        "summary": node.get("summary", ""),
+                        "attributes_json": json.dumps(node.get("attributes", {}), ensure_ascii=False),
+                        "embedding_json": json.dumps(
+                            node_embeddings[idx] if idx < len(node_embeddings) else []
+                        ),
+                        "created_at": node.get("created_at") or datetime.now(timezone.utc).isoformat(),
+                    },
+                )
+                if progress_callback:
+                    progress_callback(
+                        f"Importing nodes ({idx + 1}/{len(nodes)})...",
+                        (idx + 1) / total_steps,
+                    )
+
+            for idx, edge in enumerate(edges):
+                fact = str(edge.get("fact") or "").strip()
+                self._execute(
+                    """
+                    MATCH (src:Entity), (tgt:Entity)
+                    WHERE src.uuid=$source_uuid AND tgt.uuid=$target_uuid
+                    CREATE (src)-[:RELATION {
+                        uuid: $uuid,
+                        graph_id: $graph_id,
+                        name: $name,
+                        fact: $fact,
+                        fact_embedding_json: $fact_embedding_json,
+                        attributes_json: $attributes_json,
+                        episode_ids_json: $episode_ids_json,
+                        created_at: $created_at,
+                        valid_at: $valid_at,
+                        invalid_at: $invalid_at,
+                        expired_at: $expired_at
+                    }]->(tgt)
+                    """,
+                    {
+                        "source_uuid": edge["source_node_uuid"],
+                        "target_uuid": edge["target_node_uuid"],
+                        "uuid": edge["uuid"],
+                        "graph_id": graph_id,
+                        "name": edge.get("name", "RELATED_TO"),
+                        "fact": fact,
+                        "fact_embedding_json": json.dumps(
+                            edge_embeddings[idx] if idx < len(edge_embeddings) else []
+                        ),
+                        "attributes_json": json.dumps(edge.get("attributes", {}), ensure_ascii=False),
+                        "episode_ids_json": "[]",
+                        "created_at": edge.get("created_at") or datetime.now(timezone.utc).isoformat(),
+                        "valid_at": edge.get("valid_at"),
+                        "invalid_at": edge.get("invalid_at"),
+                        "expired_at": edge.get("expired_at"),
+                    },
+                )
+                if progress_callback:
+                    progress_callback(
+                        f"Importing edges ({idx + 1}/{len(edges)})...",
+                        (len(nodes) + idx + 1) / total_steps,
+                    )
+
+            self._invalidate_bm25_cache(graph_id)
+
+        return {
+            "node_count": len(nodes),
+            "edge_count": len(edges),
+        }
+
     def wait_for_processing(
         self,
         episode_ids: List[str],

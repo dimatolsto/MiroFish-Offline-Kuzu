@@ -17,7 +17,7 @@
 
 ## What is this?
 
-MiroFish is a multi-agent simulation engine: upload any document (press release, policy draft, financial report), and it generates hundreds of AI agents with unique personalities that simulate the public reaction on social media. Posts, arguments, opinion shifts — hour by hour.
+MiroFish is a multi-agent simulation engine: upload any document (press release, policy draft, financial report) or a pre-built graph JSON (including NetworkX node-link JSON), and it generates hundreds of AI agents with unique personalities that simulate the public reaction on social media. Posts, arguments, opinion shifts — hour by hour.
 
 The [original MiroFish](https://github.com/666ghj/MiroFish) was built for the Chinese market (Chinese UI, Zep Cloud for knowledge graphs, DashScope API). This fork makes it **fully local and fully English**:
 
@@ -31,7 +31,7 @@ The [original MiroFish](https://github.com/666ghj/MiroFish) was built for the Ch
 
 ## Workflow
 
-1. **Graph Build** — Extracts entities (people, companies, events) and relationships from your document. Builds a knowledge graph with individual and group memory via Kuzu.
+1. **Graph Build** — Extracts entities and relationships from documents, or imports a pre-built graph JSON directly, including NetworkX node-link exports. Builds a knowledge graph with individual and group memory via Kuzu.
 2. **Env Setup** — Generates hundreds of agent personas, each with unique personality, opinion bias, reaction speed, influence level, and memory of past events.
 3. **Simulation** — Agents interact on simulated social platforms: posting, replying, arguing, shifting opinions. The system tracks sentiment evolution, topic propagation, and influence dynamics in real time.
 4. **Report** — A ReportAgent analyzes the post-simulation environment, interviews a focus group of agents, searches the knowledge graph for evidence, and generates a structured analysis.

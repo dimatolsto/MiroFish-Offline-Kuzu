@@ -14,9 +14,10 @@ from ..services.ontology_generator import OntologyGenerator
 from ..services.graph_builder import GraphBuilderService
 from ..services.text_processor import TextProcessor
 from ..utils.file_parser import FileParser
+from ..utils.graph_import_parser import GraphImportParser
 from ..utils.logger import get_logger
 from ..models.task import TaskManager, TaskStatus
-from ..models.project import ProjectManager, ProjectStatus
+from ..models.project import ProjectInputMode, ProjectManager, ProjectStatus
 
 # Get logger
 logger = get_logger('mirofish.api')
@@ -179,16 +180,97 @@ def generate_ontology():
                 "error": "Please upload at least one document file"
             }), 400
 
+        valid_files = [
+            file for file in uploaded_files
+            if file and file.filename and allowed_file(file.filename)
+        ]
+        if not valid_files:
+            return jsonify({
+                "success": False,
+                "error": "No supported files found. Allowed: PDF, MD, TXT, JSON"
+            }), 400
+
+        json_files = [
+            file for file in valid_files
+            if os.path.splitext(file.filename)[1].lower() == '.json'
+        ]
+        document_files = [
+            file for file in valid_files
+            if os.path.splitext(file.filename)[1].lower() != '.json'
+        ]
+
+        if json_files and document_files:
+            return jsonify({
+                "success": False,
+                "error": "Mixed uploads are not supported. Upload either one JSON graph file or one-or-more document files."
+            }), 400
+
+        if len(json_files) > 1:
+            return jsonify({
+                "success": False,
+                "error": "Please upload exactly one JSON graph file"
+            }), 400
+
         # Create project
         project = ProjectManager.create_project(name=project_name)
         project.simulation_requirement = simulation_requirement
         logger.info(f"Project created: {project.project_id}")
+
+        if json_files:
+            try:
+                json_file = json_files[0]
+                file_info = ProjectManager.save_file_to_project(
+                    project.project_id,
+                    json_file,
+                    json_file.filename
+                )
+                project.files.append({
+                    "filename": file_info["original_filename"],
+                    "size": file_info["size"]
+                })
+
+                structured_payload = GraphImportParser.load_file(file_info["path"])
+                ProjectManager.save_structured_graph(project.project_id, structured_payload)
+
+                if project.name == 'Unnamed Project' and structured_payload.get("graph_name"):
+                    project.name = structured_payload["graph_name"]
+
+                project.input_mode = ProjectInputMode.STRUCTURED_GRAPH
+                project.structured_graph_filename = file_info["saved_filename"]
+                project.total_text_length = 0
+                project.ontology = structured_payload["ontology"]
+                project.analysis_summary = (
+                    f"Structured graph import ready: "
+                    f"{len(structured_payload['nodes'])} nodes, "
+                    f"{len(structured_payload['edges'])} edges"
+                )
+                project.status = ProjectStatus.ONTOLOGY_GENERATED
+                ProjectManager.save_project(project)
+
+                return jsonify({
+                    "success": True,
+                    "data": {
+                        "project_id": project.project_id,
+                        "project_name": project.name,
+                        "ontology": project.ontology,
+                        "analysis_summary": project.analysis_summary,
+                        "files": project.files,
+                        "total_text_length": project.total_text_length,
+                        "input_mode": project.input_mode.value
+                    }
+                })
+            except Exception:
+                ProjectManager.delete_project(project.project_id)
+                raise
         
         # Save files and extract text
         document_texts = []
         all_text = ""
 
-        for file in uploaded_files:
+        project.input_mode = ProjectInputMode.UNSTRUCTURED
+        project.structured_graph_filename = None
+
+        for file in document_files:
             if file and file.filename and allowed_file(file.filename):
                 # Save file to project directory
                 file_info = ProjectManager.save_file_to_project(
@@ -250,7 +332,8 @@ def generate_ontology():
                 "ontology": project.ontology,
                 "analysis_summary": project.analysis_summary,
                 "files": project.files,
-                "total_text_length": project.total_text_length
+                "total_text_length": project.total_text_length,
+                "input_mode": project.input_mode.value
             }
         })
         
@@ -341,13 +424,22 @@ def build_graph():
         project.chunk_size = chunk_size
         project.chunk_overlap = chunk_overlap
 
-        # Get extracted text
-        text = ProjectManager.get_extracted_text(project_id)
-        if not text:
-            return jsonify({
-                "success": False,
-                "error": "Extracted text not found"
-            }), 400
+        structured_payload = None
+        if project.input_mode == ProjectInputMode.STRUCTURED_GRAPH:
+            structured_payload = ProjectManager.get_structured_graph(project_id)
+            if not structured_payload:
+                return jsonify({
+                    "success": False,
+                    "error": "Structured graph payload not found"
+                }), 400
+        else:
+            # Get extracted text
+            text = ProjectManager.get_extracted_text(project_id)
+            if not text:
+                return jsonify({
+                    "success": False,
+                    "error": "Extracted text not found"
+                }), 400
 
         # Get ontology
         ontology = project.ontology
@@ -384,23 +476,10 @@ def build_graph():
                 # Create graph builder service (storage passed from outer closure)
                 builder = GraphBuilderService(storage=storage)
 
-                # Chunk text
-                task_manager.update_task(
-                    task_id,
-                    message="Chunking text...",
-                    progress=5
-                )
-                chunks = TextProcessor.split_text(
-                    text,
-                    chunk_size=chunk_size,
-                    overlap=chunk_overlap
-                )
-                total_chunks = len(chunks)
-
                 # Create graph
                 task_manager.update_task(
                     task_id,
-                    message="Creating Zep graph...",
+                    message="Creating graph...",
                     progress=10
                 )
                 graph_id = builder.create_graph(name=graph_name)
@@ -416,35 +495,74 @@ def build_graph():
                     progress=15
                 )
                 builder.set_ontology(graph_id, ontology)
-                
-                # Add text (progress_callback signature is (msg, progress_ratio))
-                def add_progress_callback(msg, progress_ratio):
-                    progress = 15 + int(progress_ratio * 40)  # 15% - 55%
+                total_chunks = 0
+
+                if project.input_mode == ProjectInputMode.STRUCTURED_GRAPH:
+                    def import_progress_callback(msg, progress_ratio):
+                        progress = 20 + int(progress_ratio * 65)  # 20% - 85%
+                        task_manager.update_task(
+                            task_id,
+                            message=msg,
+                            progress=progress
+                        )
+
                     task_manager.update_task(
                         task_id,
-                        message=msg,
-                        progress=progress
+                        message="Starting structured graph import...",
+                        progress=20
+                    )
+                    builder.import_structured_graph(
+                        graph_id,
+                        structured_payload,
+                        progress_callback=import_progress_callback
+                    )
+                    task_manager.update_task(
+                        task_id,
+                        message="Structured graph import completed, retrieving graph data...",
+                        progress=90
+                    )
+                else:
+                    # Chunk text
+                    task_manager.update_task(
+                        task_id,
+                        message="Chunking text...",
+                        progress=5
+                    )
+                    chunks = TextProcessor.split_text(
+                        text,
+                        chunk_size=chunk_size,
+                        overlap=chunk_overlap
+                    )
+                    total_chunks = len(chunks)
+
+                    # Add text (progress_callback signature is (msg, progress_ratio))
+                    def add_progress_callback(msg, progress_ratio):
+                        progress = 15 + int(progress_ratio * 40)  # 15% - 55%
+                        task_manager.update_task(
+                            task_id,
+                            message=msg,
+                            progress=progress
+                        )
+
+                    task_manager.update_task(
+                        task_id,
+                        message=f"Starting to add {total_chunks} text chunks...",
+                        progress=15
                     )
 
-                task_manager.update_task(
-                    task_id,
-                    message=f"Starting to add {total_chunks} text chunks...",
-                    progress=15
-                )
+                    builder.add_text_batches(
+                        graph_id,
+                        chunks,
+                        batch_size=3,
+                        progress_callback=add_progress_callback
+                    )
 
-                episode_uuids = builder.add_text_batches(
-                    graph_id,
-                    chunks,
-                    batch_size=3,
-                    progress_callback=add_progress_callback
-                )
-
-                # Graph processing is synchronous, no need to wait
-                task_manager.update_task(
-                    task_id,
-                    message="Text processing completed, generating graph data...",
-                    progress=90
-                )
+                    # Graph processing is synchronous, no need to wait
+                    task_manager.update_task(
+                        task_id,
+                        message="Text processing completed, generating graph data...",
+                        progress=90
+                    )
 
                 # Get graph data
                 task_manager.update_task(

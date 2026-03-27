@@ -235,6 +235,19 @@ class GraphBuilderService:
         logger.info(f"[graph_build] All {total_chunks} chunks processed successfully")
         return episode_uuids
 
+    def import_structured_graph(
+        self,
+        graph_id: str,
+        payload: Dict[str, Any],
+        progress_callback: Optional[Callable] = None
+    ) -> Dict[str, int]:
+        """Import a normalized structured graph payload into storage."""
+        return self.storage.import_graph_data(
+            graph_id=graph_id,
+            payload=payload,
+            progress_callback=progress_callback,
+        )
+
     def _get_graph_info(self, graph_id: str) -> GraphInfo:
         """Get graph information"""
         info = self.storage.get_graph_info(graph_id)

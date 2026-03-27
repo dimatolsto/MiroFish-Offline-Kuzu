@@ -50,6 +50,15 @@ class GraphStorage(ABC):
         """Batch-add text chunks. Returns list of episode_ids."""
 
     @abstractmethod
+    def import_graph_data(
+        self,
+        graph_id: str,
+        payload: Dict[str, Any],
+        progress_callback: Optional[Callable] = None,
+    ) -> Dict[str, int]:
+        """Import a normalized structured graph payload. Returns node/edge counts."""
+
+    @abstractmethod
     def wait_for_processing(
         self,
         episode_ids: List[str],
