@@ -118,8 +118,10 @@ EMBEDDING_MODEL=embeddinggemma:300m
 EMBEDDING_BASE_URL=http://127.0.0.1:11434
 
 # Hybrid search weights (vector + BM25s)
-SEARCH_VECTOR_WEIGHT=0.7
-SEARCH_KEYWORD_WEIGHT=0.3
+SEARCH_VECTOR_WEIGHT=0.5
+SEARCH_KEYWORD_WEIGHT=0.5
+SEARCH_RRF_K=60
+SEARCH_BM25_TOP_K=100
 
 # OASIS / CAMEL runtime
 OPENAI_API_KEY=ollama
@@ -168,7 +170,7 @@ This fork introduces a clean abstraction layer between the application and the g
 
 - `GraphStorage` is an abstract interface — swap Kuzu for any other graph DB by implementing one class
 - Dependency injection via Flask `app.extensions` — no global singletons
-- Hybrid search: 0.7 × vector similarity + 0.3 × BM25s keyword search
+- Hybrid search: weighted Reciprocal Rank Fusion (RRF) over vector and BM25s rankings
 - Synchronous NER/RE extraction via local LLM (replaces Zep's async episodes)
 - All original dataclasses and LLM tools (InsightForge, Panorama, Agent Interviews) preserved
 

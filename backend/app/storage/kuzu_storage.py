@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional
 
 from ..config import Config
-from ..utils.bm25_utils import BM25Ranker, normalize_score_map
+from ..utils.bm25_utils import BM25Ranker
 from .embedding_service import EmbeddingService
 from .graph_storage import GraphStorage
 from .ner_extractor import NERExtractor
@@ -144,8 +144,8 @@ class KuzuStorage(GraphStorage):
         return dot / (norm_a * norm_b)
 
     def _get_hybrid_weights(self) -> tuple[float, float]:
-        default_vector = 0.7
-        default_keyword = 0.3
+        default_vector = 0.5
+        default_keyword = 0.5
 
         try:
             vector_weight = float(Config.SEARCH_VECTOR_WEIGHT)
@@ -163,6 +163,63 @@ class KuzuStorage(GraphStorage):
             return default_vector, default_keyword
 
         return vector_weight / total, keyword_weight / total
+
+    def _get_rrf_k(self) -> int:
+        default_k = 60
+        try:
+            value = int(Config.SEARCH_RRF_K)
+        except (TypeError, ValueError):
+            return default_k
+        if value <= 0:
+            return default_k
+        return value
+
+    def _get_bm25_top_k(self) -> int:
+        default_top_k = 100
+        try:
+            value = int(Config.SEARCH_BM25_TOP_K)
+        except (TypeError, ValueError):
+            return default_top_k
+        if value <= 0:
+            return default_top_k
+        return value
+
+    @staticmethod
+    def _rank_map_from_scores(scores: Dict[str, float]) -> Dict[str, int]:
+        """
+        Convert score map into dense ranks (1 = best), tie-safe.
+        """
+        if not scores:
+            return {}
+        rounded_scores = {doc_id: round(float(score), 12) for doc_id, score in scores.items()}
+        unique_sorted = sorted(set(rounded_scores.values()), reverse=True)
+        dense_rank = {score: idx + 1 for idx, score in enumerate(unique_sorted)}
+        return {doc_id: dense_rank[score] for doc_id, score in rounded_scores.items()}
+
+    @staticmethod
+    def _rrf_fuse(
+        doc_ids: List[str],
+        rank_sources: List[tuple[Dict[str, int], float]],
+        rrf_k: int,
+    ) -> Dict[str, float]:
+        fused: Dict[str, float] = {}
+        for doc_id in doc_ids:
+            total = 0.0
+            for rank_map, weight in rank_sources:
+                rank = rank_map.get(doc_id)
+                if rank is None:
+                    continue
+                total += weight / float(rrf_k + rank)
+            fused[doc_id] = total
+        return fused
+
+    @staticmethod
+    def _top_k_positive_scores(scores: Dict[str, float], top_k: int) -> Dict[str, float]:
+        if not scores:
+            return {}
+        ranked = sorted(scores.items(), key=lambda item: item[1], reverse=True)
+        filtered = [(doc_id, score) for doc_id, score in ranked if score > 0][:top_k]
+        return {doc_id: score for doc_id, score in filtered}
 
     def _invalidate_bm25_cache(self, graph_id: str) -> None:
         with self._cache_lock:
@@ -603,6 +660,8 @@ class KuzuStorage(GraphStorage):
     ):
         result = {"edges": [], "nodes": [], "query": query}
         vector_weight, keyword_weight = self._get_hybrid_weights()
+        rrf_k = self._get_rrf_k()
+        bm25_top_k = self._get_bm25_top_k()
         query_vec: List[float] = []
         try:
             query_vec = self._embedding.embed(query)
@@ -621,12 +680,14 @@ class KuzuStorage(GraphStorage):
                 doc_ids=edge_doc_ids,
                 documents=edge_docs,
             )
-            edge_keyword_scores = normalize_score_map(edge_ranker.score(query))
+            edge_keyword_scores = self._top_k_positive_scores(
+                edge_ranker.score(query),
+                bm25_top_k,
+            )
 
-            scored_edges = []
+            edge_vector_scores: Dict[str, float] = {}
             for edge in all_edges:
                 edge_uuid = edge.get("uuid", "")
-                key_score = edge_keyword_scores.get(edge_uuid, 0.0)
                 emb_json = edge.get("fact_embedding_json")
                 vec = []
                 if emb_json:
@@ -634,8 +695,21 @@ class KuzuStorage(GraphStorage):
                         vec = json.loads(emb_json)
                     except Exception:
                         vec = []
-                vec_score = self._cosine(query_vec, vec)
-                score = (vector_weight * vec_score) + (keyword_weight * key_score)
+                edge_vector_scores[edge_uuid] = self._cosine(query_vec, vec)
+
+            edge_rrf_scores = self._rrf_fuse(
+                doc_ids=edge_doc_ids,
+                rank_sources=[
+                    (self._rank_map_from_scores(edge_vector_scores), vector_weight),
+                    (self._rank_map_from_scores(edge_keyword_scores), keyword_weight),
+                ],
+                rrf_k=rrf_k,
+            )
+
+            scored_edges = []
+            for edge in all_edges:
+                edge_uuid = edge.get("uuid", "")
+                score = edge_rrf_scores.get(edge_uuid, 0.0)
                 scored_edges.append((score, edge))
             scored_edges.sort(key=lambda x: x[0], reverse=True)
             for score, edge in scored_edges[:limit]:
@@ -670,13 +744,16 @@ class KuzuStorage(GraphStorage):
                 doc_ids=node_doc_ids,
                 documents=node_docs,
             )
-            node_keyword_scores = normalize_score_map(node_ranker.score(query))
+            node_keyword_scores = self._top_k_positive_scores(
+                node_ranker.score(query),
+                bm25_top_k,
+            )
+            node_vector_scores: Dict[str, float] = {}
 
             for entry in normalized_nodes:
                 node = entry["node"]
                 row = entry["row"]
                 node_uuid = node.get("uuid", "")
-                key_score = node_keyword_scores.get(node_uuid, 0.0)
                 vec = []
                 emb_json = row.get("embedding_json")
                 if emb_json:
@@ -684,8 +761,21 @@ class KuzuStorage(GraphStorage):
                         vec = json.loads(emb_json)
                     except Exception:
                         vec = []
-                vec_score = self._cosine(query_vec, vec)
-                score = (vector_weight * vec_score) + (keyword_weight * key_score)
+                node_vector_scores[node_uuid] = self._cosine(query_vec, vec)
+
+            node_rrf_scores = self._rrf_fuse(
+                doc_ids=node_doc_ids,
+                rank_sources=[
+                    (self._rank_map_from_scores(node_vector_scores), vector_weight),
+                    (self._rank_map_from_scores(node_keyword_scores), keyword_weight),
+                ],
+                rrf_k=rrf_k,
+            )
+
+            for entry in normalized_nodes:
+                node = entry["node"]
+                node_uuid = node.get("uuid", "")
+                score = node_rrf_scores.get(node_uuid, 0.0)
                 scored_nodes.append((score, node))
             scored_nodes.sort(key=lambda x: x[0], reverse=True)
             for score, node in scored_nodes[:limit]:

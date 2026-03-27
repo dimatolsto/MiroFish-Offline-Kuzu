@@ -25,6 +25,14 @@ def _float_env(key: str, default: float) -> float:
         return default
 
 
+def _int_env(key: str, default: int) -> int:
+    raw = os.environ.get(key, str(default))
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return default
+
+
 class Config:
     """Flask configuration class"""
 
@@ -55,8 +63,10 @@ class Config:
     EMBEDDING_BASE_URL = os.environ.get('EMBEDDING_BASE_URL', 'http://localhost:11434')
 
     # Hybrid search scoring weights
-    SEARCH_VECTOR_WEIGHT = _float_env('SEARCH_VECTOR_WEIGHT', 0.7)
-    SEARCH_KEYWORD_WEIGHT = _float_env('SEARCH_KEYWORD_WEIGHT', 0.3)
+    SEARCH_VECTOR_WEIGHT = _float_env('SEARCH_VECTOR_WEIGHT', 0.5)
+    SEARCH_KEYWORD_WEIGHT = _float_env('SEARCH_KEYWORD_WEIGHT', 0.5)
+    SEARCH_RRF_K = _int_env('SEARCH_RRF_K', 60)
+    SEARCH_BM25_TOP_K = _int_env('SEARCH_BM25_TOP_K', 100)
 
     # File upload configuration
     MAX_CONTENT_LENGTH = 50 * 1024 * 1024  # 50MB

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from app.config import Config
 from app.storage.kuzu_storage import KuzuStorage
 from app.utils.bm25_utils import BM25Ranker, normalize_score_map, tokenize_for_bm25
 
@@ -122,3 +123,22 @@ def test_search_response_shape_is_stable(tmp_path):
         assert "name" in node
         assert "summary" in node
         assert "score" in node
+
+
+def test_rrf_prefers_bm25_match_when_vector_scores_tie(tmp_path, monkeypatch):
+    monkeypatch.setattr(Config, "SEARCH_VECTOR_WEIGHT", 0.5)
+    monkeypatch.setattr(Config, "SEARCH_KEYWORD_WEIGHT", 0.5)
+    monkeypatch.setattr(Config, "SEARCH_RRF_K", 60)
+    monkeypatch.setattr(Config, "SEARCH_BM25_TOP_K", 100)
+
+    storage = _create_storage(tmp_path / "rrf_test.kuzu")
+    graph_id = storage.create_graph("RRF Test")
+    storage.set_ontology(graph_id, {})
+
+    storage.add_text(graph_id, "Market rally accelerates across sectors.")
+    storage.add_text(graph_id, "Sports transfer rumors spread quickly.")
+
+    result = storage.search(graph_id=graph_id, query="market rally", limit=2, scope="edges")
+    assert result["edges"]
+    top_fact = result["edges"][0].get("fact", "").lower()
+    assert "market" in top_fact
