@@ -85,7 +85,7 @@ class EdgeInfo:
     target_node_uuid: str
     source_node_name: Optional[str] = None
     target_node_name: Optional[str] = None
-    # Temporal information (may be absent in Neo4j — kept for interface compat)
+    # Temporal information (may be absent in Kuzu — kept for interface compat)
     created_at: Optional[str] = None
     valid_at: Optional[str] = None
     invalid_at: Optional[str] = None
@@ -375,7 +375,7 @@ class InterviewResult:
 
 class GraphToolsService:
     """
-    Graph Retrieval Tools Service (via GraphStorage / Neo4j)
+    Graph Retrieval Tools Service (via GraphStorage / Kuzu)
 
     [Core Retrieval Tools - Optimized]
     1. insight_forge - Deep Insight Retrieval (Most powerful, auto-generates sub-questions, multi-dimensional retrieval)
@@ -415,7 +415,7 @@ class GraphToolsService:
         scope: str = "edges"
     ) -> SearchResult:
         """
-        Graph semantic search (hybrid: vector + BM25 via Neo4j)
+        Graph semantic search (hybrid: vector + BM25 via Kuzu)
 
         Args:
             graph_id: Graph ID

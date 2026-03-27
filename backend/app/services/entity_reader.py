@@ -1,6 +1,6 @@
 """
 Entity reading and filtering service.
-Reads nodes from Neo4j graph, filters out meaningful entity type nodes.
+Reads nodes from Kuzu graph, filters out meaningful entity type nodes.
 
 Replaces zep_entity_reader.py — all Zep Cloud calls replaced by GraphStorage.
 """
@@ -65,7 +65,7 @@ class FilteredEntities:
 
 class EntityReader:
     """
-    Entity reading and filtering service (via GraphStorage / Neo4j)
+    Entity reading and filtering service (via GraphStorage / Kuzu)
 
     Main capabilities:
     1. Read all nodes from the graph

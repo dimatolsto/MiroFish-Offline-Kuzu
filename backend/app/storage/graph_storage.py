@@ -2,7 +2,7 @@
 GraphStorage — abstract interface for graph storage backends.
 
 All Zep Cloud calls are replaced by this abstraction.
-Current implementation: Neo4jStorage (neo4j_storage.py).
+Current implementation: KuzuStorage (kuzu_storage.py).
 """
 
 from abc import ABC, abstractmethod
@@ -58,7 +58,7 @@ class GraphStorage(ABC):
     ) -> None:
         """
         Wait for episodes to be processed.
-        For Neo4j: no-op (synchronous processing).
+        For Kuzu: no-op (synchronous processing).
         Kept for API compatibility with Zep-era callers.
         """
 

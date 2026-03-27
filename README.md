@@ -24,14 +24,14 @@ The [original MiroFish](https://github.com/666ghj/MiroFish) was built for the Ch
 | Original MiroFish | MiroFish-Offline |
 |---|---|
 | Chinese UI | **English UI** (1,000+ strings translated) |
-| Zep Cloud (graph memory) | **Neo4j Community Edition 5.15** |
-| DashScope / OpenAI API (LLM) | **Ollama** (qwen2.5, llama3, etc.) |
-| Zep Cloud embeddings | **nomic-embed-text** via Ollama |
+| Zep Cloud (graph memory) | **Kuzu (embedded graph DB)** |
+| DashScope / OpenAI API (LLM) | **Ollama** (gemma3, llama3, etc.) |
+| Zep Cloud embeddings | **Local embedding model** via Ollama (for example `embeddinggemma:300m`) |
 | Cloud API keys required | **Zero cloud dependencies** |
 
 ## Workflow
 
-1. **Graph Build** — Extracts entities (people, companies, events) and relationships from your document. Builds a knowledge graph with individual and group memory via Neo4j.
+1. **Graph Build** — Extracts entities (people, companies, events) and relationships from your document. Builds a knowledge graph with individual and group memory via Kuzu.
 2. **Env Setup** — Generates hundreds of agent personas, each with unique personality, opinion bias, reaction speed, influence level, and memory of past events.
 3. **Simulation** — Agents interact on simulated social platforms: posting, replying, arguing, shifting opinions. The system tracks sentiment evolution, topic propagation, and influence dynamics in real time.
 4. **Report** — A ReportAgent analyzes the post-simulation environment, interviews a focus group of agents, searches the knowledge graph for evidence, and generates a structured analysis.
@@ -48,7 +48,7 @@ The [original MiroFish](https://github.com/666ghj/MiroFish) was built for the Ch
 ### Prerequisites
 
 - Docker & Docker Compose (recommended), **or**
-- Python 3.11+, Node.js 18+, Neo4j 5.15+, Ollama
+- Python 3.11+, Node.js 18+, Ollama
 
 ### Option A: Docker (easiest)
 
@@ -57,47 +57,38 @@ git clone https://github.com/nikmcfly/MiroFish-Offline.git
 cd MiroFish-Offline
 cp .env.example .env
 
-# Start all services (Neo4j, Ollama, MiroFish)
+# Start all services (Ollama, MiroFish)
 docker compose up -d
 
-# Pull the required models into Ollama
-docker exec mirofish-ollama ollama pull qwen2.5:32b
-docker exec mirofish-ollama ollama pull nomic-embed-text
+# Pull the required models into Ollama (example defaults)
+docker exec mirofish-ollama ollama pull gemma3:4b
+docker exec mirofish-ollama ollama pull embeddinggemma:300m
 ```
 
 Open `http://localhost:3000` — that's it.
 
 ### Option B: Manual
 
-**1. Start Neo4j**
-
-```bash
-docker run -d --name neo4j \
-  -p 7474:7474 -p 7687:7687 \
-  -e NEO4J_AUTH=neo4j/mirofish \
-  neo4j:5.15-community
-```
-
-**2. Start Ollama & pull models**
+**1. Start Ollama & pull models**
 
 ```bash
 ollama serve &
-ollama pull qwen2.5:32b      # LLM (or qwen2.5:14b for less VRAM)
-ollama pull nomic-embed-text  # Embeddings (768d)
+ollama pull gemma3:4b              # LLM example
+ollama pull embeddinggemma:300m    # Embedding model example
 ```
 
-**3. Configure & run backend**
+**2. Configure & run backend**
 
 ```bash
 cp .env.example .env
-# Edit .env if your Neo4j/Ollama are on non-default ports
+# Edit .env if your Ollama path or Kuzu DB path is non-default
 
 cd backend
 pip install -r requirements.txt
 python run.py
 ```
 
-**4. Run frontend**
+**3. Run frontend**
 
 ```bash
 cd frontend
@@ -114,20 +105,23 @@ All settings are in `.env` (copy from `.env.example`):
 ```bash
 # LLM — points to local Ollama (OpenAI-compatible API)
 LLM_API_KEY=ollama
-LLM_BASE_URL=http://localhost:11434/v1
-LLM_MODEL_NAME=qwen2.5:32b
+LLM_BASE_URL=http://127.0.0.1:11434/v1
+LLM_MODEL_NAME=gemma3:4b
 
-# Neo4j
-NEO4J_URI=bolt://localhost:7687
-NEO4J_USER=neo4j
-NEO4J_PASSWORD=mirofish
+# Embedded graph DB (no server)
+KUZU_DB_PATH=./backend/uploads/kuzu/mirofish.kuzu
 
 # Embeddings
-EMBEDDING_MODEL=nomic-embed-text
-EMBEDDING_BASE_URL=http://localhost:11434
+EMBEDDING_MODEL=embeddinggemma:300m
+EMBEDDING_BASE_URL=http://127.0.0.1:11434
+
+# OASIS / CAMEL runtime
+OPENAI_API_KEY=ollama
+OPENAI_API_BASE_URL=http://127.0.0.1:11434/v1
+OASIS_DISABLE_NEO4J_VISUALIZATION=true
 ```
 
-Works with any OpenAI-compatible API — swap Ollama for Claude, GPT, or any other provider by changing `LLM_BASE_URL` and `LLM_API_KEY`.
+Works with any OpenAI-compatible API — swap providers by changing `LLM_BASE_URL`/`LLM_API_KEY` and `OPENAI_API_BASE_URL`/`OPENAI_API_KEY`.
 
 ## Architecture
 
@@ -138,7 +132,7 @@ This fork introduces a clean abstraction layer between the application and the g
 │              Flask API                   │
 │  graph.py  simulation.py  report.py     │
 └──────────────┬──────────────────────────┘
-               │ app.extensions['neo4j_storage']
+               │ app.extensions['graph_storage']
 ┌──────────────▼──────────────────────────┐
 │           Service Layer                  │
 │  EntityReader  GraphToolsService         │
@@ -149,7 +143,7 @@ This fork introduces a clean abstraction layer between the application and the g
 │         GraphStorage (abstract)          │
 │              │                            │
 │    ┌─────────▼─────────┐                │
-│    │   Neo4jStorage     │                │
+│    │   KuzuStorage      │                │
 │    │  ┌───────────────┐ │                │
 │    │  │ EmbeddingService│ ← Ollama       │
 │    │  │ NERExtractor   │ ← Ollama LLM   │
@@ -159,14 +153,14 @@ This fork introduces a clean abstraction layer between the application and the g
 └─────────────────────────────────────────┘
                │
         ┌──────▼──────┐
-        │  Neo4j CE   │
-        │  5.15       │
+        │   Kuzu DB   │
+        │  embedded   │
         └─────────────┘
 ```
 
 **Key design decisions:**
 
-- `GraphStorage` is an abstract interface — swap Neo4j for any other graph DB by implementing one class
+- `GraphStorage` is an abstract interface — swap Kuzu for any other graph DB by implementing one class
 - Dependency injection via Flask `app.extensions` — no global singletons
 - Hybrid search: 0.7 × vector similarity + 0.3 × BM25 keyword search
 - Synchronous NER/RE extraction via local LLM (replaces Zep's async episodes)
@@ -181,7 +175,7 @@ This fork introduces a clean abstraction layer between the application and the g
 | Disk | 20 GB | 50 GB |
 | CPU | 4 cores | 8+ cores |
 
-CPU-only mode works but is significantly slower for LLM inference. For lighter setups, use `qwen2.5:14b` or `qwen2.5:7b`.
+CPU-only mode works but is significantly slower for LLM inference. For lighter setups, use smaller models such as `gemma3:4b`.
 
 ## Use Cases
 
@@ -199,7 +193,7 @@ AGPL-3.0 — same as the original MiroFish project. See [LICENSE](./LICENSE).
 This is a modified fork of [MiroFish](https://github.com/666ghj/MiroFish) by [666ghj](https://github.com/666ghj), originally supported by [Shanda Group](https://www.shanda.com/). The simulation engine is powered by [OASIS](https://github.com/camel-ai/oasis) from the CAMEL-AI team.
 
 **Modifications in this fork:**
-- Backend migrated from Zep Cloud to local Neo4j CE 5.15 + Ollama
+- Backend migrated from Zep Cloud to local Kuzu + Ollama
 - Entire frontend translated from Chinese to English (20 files, 1,000+ strings)
-- All Zep references replaced with Neo4j across the UI
+- All Zep references replaced with Kuzu-backed graph storage across the UI
 - Rebranded to MiroFish Offline

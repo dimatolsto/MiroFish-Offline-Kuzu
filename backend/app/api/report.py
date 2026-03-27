@@ -70,9 +70,9 @@ def generate_report():
 
         # Initialize graph_tools in Flask context BEFORE spawning thread
         # (current_app is not available inside background threads)
-        storage = current_app.extensions.get('neo4j_storage')
+        storage = current_app.extensions.get('graph_storage')
         if not storage:
-            return jsonify({"success": False, "error": "GraphStorage not initialized — check Neo4j connection"}), 500
+            return jsonify({"success": False, "error": "GraphStorage not initialized — check Kuzu initialization"}), 500
         graph_tools = GraphToolsService(storage=storage)
 
         def run_generate():
@@ -249,9 +249,9 @@ def chat_with_report_agent():
 
         simulation_requirement = project.simulation_requirement or ""
 
-        storage = current_app.extensions.get('neo4j_storage')
+        storage = current_app.extensions.get('graph_storage')
         if not storage:
-            raise ValueError("GraphStorage not initialized — check Neo4j connection")
+            raise ValueError("GraphStorage not initialized — check Kuzu initialization")
         graph_tools = GraphToolsService(storage=storage)
 
         agent = ReportAgent(
@@ -393,9 +393,9 @@ def search_graph_tool():
         limit = data.get('limit', 10)
         if not graph_id or not query:
             return jsonify({"success": False, "error": "Please provide graph_id and query"}), 400
-        storage = current_app.extensions.get('neo4j_storage')
+        storage = current_app.extensions.get('graph_storage')
         if not storage:
-            raise ValueError("GraphStorage not initialized — check Neo4j connection")
+            raise ValueError("GraphStorage not initialized — check Kuzu initialization")
         tools = GraphToolsService(storage=storage)
         result = tools.search_graph(graph_id=graph_id, query=query, limit=limit)
         return jsonify({"success": True, "data": result.to_dict()})
@@ -411,9 +411,9 @@ def get_graph_statistics_tool():
         graph_id = data.get('graph_id')
         if not graph_id:
             return jsonify({"success": False, "error": "Please provide graph_id"}), 400
-        storage = current_app.extensions.get('neo4j_storage')
+        storage = current_app.extensions.get('graph_storage')
         if not storage:
-            raise ValueError("GraphStorage not initialized — check Neo4j connection")
+            raise ValueError("GraphStorage not initialized — check Kuzu initialization")
         tools = GraphToolsService(storage=storage)
         result = tools.get_graph_statistics(graph_id)
         return jsonify({"success": True, "data": result})

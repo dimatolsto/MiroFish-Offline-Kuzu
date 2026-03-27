@@ -1,0 +1,687 @@
+"""
+KuzuStorage — embedded Kuzu implementation of GraphStorage.
+
+This backend is fully local (no server, no Docker requirement).
+It preserves the GraphStorage contract used across the app.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import os
+import threading
+import uuid
+from datetime import datetime, timezone
+from typing import Any, Callable, Dict, List, Optional
+
+from ..config import Config
+from .embedding_service import EmbeddingService
+from .graph_storage import GraphStorage
+from .ner_extractor import NERExtractor
+
+try:
+    import kuzu
+except Exception as exc:  # pragma: no cover - import guard
+    kuzu = None
+    _kuzu_import_error = exc
+else:
+    _kuzu_import_error = None
+
+
+logger = logging.getLogger("mirofish.kuzu_storage")
+
+
+class KuzuStorage(GraphStorage):
+    """
+    Kuzu implementation of the GraphStorage interface.
+
+    Concurrency model:
+    - One thread-local Kuzu connection per thread
+    - A process-local write lock to serialize writes safely
+    """
+
+    def __init__(
+        self,
+        db_path: Optional[str] = None,
+        embedding_service: Optional[EmbeddingService] = None,
+        ner_extractor: Optional[NERExtractor] = None,
+    ):
+        if kuzu is None:
+            raise RuntimeError(
+                "Kuzu Python package is not available. Install dependency `kuzu`."
+            ) from _kuzu_import_error
+
+        self._db_path = db_path or Config.KUZU_DB_PATH
+        os.makedirs(os.path.dirname(self._db_path), exist_ok=True)
+
+        self._db = kuzu.Database(self._db_path)
+        self._conn_local = threading.local()
+        self._write_lock = threading.RLock()
+
+        self._embedding = embedding_service or EmbeddingService()
+        self._ner = ner_extractor or NERExtractor()
+
+        self._ensure_schema()
+
+    def close(self):
+        # Kuzu Python handles connection cleanup via GC; keep explicit hook for API parity.
+        pass
+
+    def _conn(self):
+        conn = getattr(self._conn_local, "conn", None)
+        if conn is None:
+            conn = kuzu.Connection(self._db)
+            self._conn_local.conn = conn
+        return conn
+
+    @staticmethod
+    def _q(value: Any) -> str:
+        if value is None:
+            return "NULL"
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        if isinstance(value, (int, float)):
+            return str(value)
+        # Escape for Cypher string literals, including control chars that break parsing.
+        escaped = (
+            str(value)
+            .replace("\\", "\\\\")
+            .replace("'", "''")
+            .replace("\n", "\\n")
+            .replace("\r", "\\r")
+            .replace("\t", "\\t")
+        )
+        return "'" + escaped + "'"
+
+    def _execute(self, query: str, params: Optional[Dict[str, Any]] = None):
+        if params is None:
+            return self._conn().execute(query)
+        return self._conn().execute(query, params)
+
+    def _rows(self, result) -> List[Dict[str, Any]]:
+        if result is None:
+            return []
+        rows: List[Dict[str, Any]] = []
+        col_names: List[str] = []
+        try:
+            col_names = list(result.get_column_names())
+        except Exception:
+            col_names = []
+
+        while True:
+            try:
+                has_next = result.has_next()
+            except Exception:
+                break
+            if not has_next:
+                break
+            raw = result.get_next()
+            if isinstance(raw, dict):
+                rows.append(raw)
+            elif isinstance(raw, (list, tuple)):
+                if col_names and len(col_names) == len(raw):
+                    rows.append(dict(zip(col_names, raw)))
+                else:
+                    rows.append({str(i): v for i, v in enumerate(raw)})
+            else:
+                rows.append({"0": raw})
+        return rows
+
+    @staticmethod
+    def _cosine(vec_a: List[float], vec_b: List[float]) -> float:
+        if not vec_a or not vec_b or len(vec_a) != len(vec_b):
+            return 0.0
+        dot = sum(a * b for a, b in zip(vec_a, vec_b))
+        norm_a = math.sqrt(sum(a * a for a in vec_a))
+        norm_b = math.sqrt(sum(b * b for b in vec_b))
+        if norm_a == 0 or norm_b == 0:
+            return 0.0
+        return dot / (norm_a * norm_b)
+
+    @staticmethod
+    def _keyword_score(text: str, query: str) -> float:
+        if not text:
+            return 0.0
+        text_l = text.lower()
+        query_l = query.lower()
+        if query_l in text_l:
+            return 1.0
+        tokens = [tok for tok in query_l.replace(",", " ").split() if tok]
+        if not tokens:
+            return 0.0
+        hits = sum(1 for tok in tokens if tok in text_l)
+        return hits / max(len(tokens), 1)
+
+    def _ensure_schema(self):
+        schema_queries = [
+            """
+            CREATE NODE TABLE IF NOT EXISTS Graph(
+                graph_id STRING,
+                name STRING,
+                description STRING,
+                ontology_json STRING,
+                created_at STRING,
+                PRIMARY KEY(graph_id)
+            )
+            """,
+            """
+            CREATE NODE TABLE IF NOT EXISTS Entity(
+                entity_key STRING,
+                uuid STRING,
+                graph_id STRING,
+                name STRING,
+                name_lower STRING,
+                entity_type STRING,
+                summary STRING,
+                attributes_json STRING,
+                embedding_json STRING,
+                created_at STRING,
+                PRIMARY KEY(entity_key)
+            )
+            """,
+            """
+            CREATE NODE TABLE IF NOT EXISTS Episode(
+                uuid STRING,
+                graph_id STRING,
+                data STRING,
+                processed BOOL,
+                created_at STRING,
+                PRIMARY KEY(uuid)
+            )
+            """,
+            """
+            CREATE REL TABLE IF NOT EXISTS RELATION(
+                FROM Entity TO Entity,
+                uuid STRING,
+                graph_id STRING,
+                name STRING,
+                fact STRING,
+                fact_embedding_json STRING,
+                attributes_json STRING,
+                episode_ids_json STRING,
+                created_at STRING,
+                valid_at STRING,
+                invalid_at STRING,
+                expired_at STRING
+            )
+            """,
+        ]
+
+        with self._write_lock:
+            for query in schema_queries:
+                try:
+                    self._execute(query)
+                except Exception as exc:
+                    logger.warning("Kuzu schema setup warning: %s", exc)
+
+    def create_graph(self, name: str, description: str = "") -> str:
+        graph_id = str(uuid.uuid4())
+        now = datetime.now(timezone.utc).isoformat()
+        query = f"""
+        CREATE (g:Graph {{
+            graph_id: {self._q(graph_id)},
+            name: {self._q(name)},
+            description: {self._q(description)},
+            ontology_json: {self._q("{}")},
+            created_at: {self._q(now)}
+        }})
+        """
+        with self._write_lock:
+            self._execute(query)
+        return graph_id
+
+    def delete_graph(self, graph_id: str) -> None:
+        with self._write_lock:
+            self._execute(
+                f"MATCH (src:Entity)-[r:RELATION]->(tgt:Entity) WHERE r.graph_id={self._q(graph_id)} DELETE r"
+            )
+            self._execute(f"MATCH (e:Episode) WHERE e.graph_id={self._q(graph_id)} DELETE e")
+            self._execute(f"MATCH (n:Entity) WHERE n.graph_id={self._q(graph_id)} DELETE n")
+            self._execute(f"MATCH (g:Graph) WHERE g.graph_id={self._q(graph_id)} DELETE g")
+
+    def set_ontology(self, graph_id: str, ontology: Dict[str, Any]) -> None:
+        ontology_json = json.dumps(ontology, ensure_ascii=False)
+        with self._write_lock:
+            self._execute(
+                f"""
+                MATCH (g:Graph) WHERE g.graph_id={self._q(graph_id)}
+                SET g.ontology_json={self._q(ontology_json)}
+                """
+            )
+
+    def get_ontology(self, graph_id: str) -> Dict[str, Any]:
+        rows = self._rows(
+            self._execute(
+                f"MATCH (g:Graph) WHERE g.graph_id={self._q(graph_id)} RETURN g.ontology_json AS oj"
+            )
+        )
+        if not rows:
+            return {}
+        raw = rows[0].get("oj")
+        if not raw:
+            return {}
+        try:
+            return json.loads(raw)
+        except Exception:
+            return {}
+
+    def add_text(self, graph_id: str, text: str) -> str:
+        episode_id = str(uuid.uuid4())
+        now = datetime.now(timezone.utc).isoformat()
+
+        ontology = self.get_ontology(graph_id)
+        extraction = self._ner.extract(text, ontology)
+        entities = extraction.get("entities", [])
+        relations = extraction.get("relations", [])
+
+        entity_summaries = [f"{e['name']} ({e['type']})" for e in entities]
+        fact_texts = [r.get("fact", f"{r['source']} {r['type']} {r['target']}") for r in relations]
+        all_texts = entity_summaries + fact_texts
+
+        embeddings: List[List[float]] = []
+        if all_texts:
+            try:
+                embeddings = self._embedding.embed_batch(all_texts)
+            except Exception as exc:
+                logger.warning("Embedding failed in add_text, using empty vectors: %s", exc)
+                embeddings = [[] for _ in all_texts]
+        entity_embeddings = embeddings[: len(entities)]
+        relation_embeddings = embeddings[len(entities) :]
+
+        with self._write_lock:
+            self._execute(
+                """
+                CREATE (ep:Episode {
+                    uuid: $episode_id,
+                    graph_id: $graph_id,
+                    data: $data,
+                    processed: true,
+                    created_at: $created_at
+                })
+                """,
+                {
+                    "episode_id": episode_id,
+                    "graph_id": graph_id,
+                    "data": text,
+                    "created_at": now,
+                },
+            )
+
+            entity_uuid_map: Dict[str, str] = {}
+            for idx, entity in enumerate(entities):
+                ename = entity["name"]
+                etype = entity.get("type", "Entity") or "Entity"
+                attrs = json.dumps(entity.get("attributes", {}), ensure_ascii=False)
+                summary = entity_summaries[idx]
+                embedding_json = json.dumps(entity_embeddings[idx] if idx < len(entity_embeddings) else [])
+                entity_key = f"{graph_id}|{ename.lower()}"
+                new_uuid = str(uuid.uuid4())
+
+                merge_q = """
+                MERGE (n:Entity {entity_key: $entity_key})
+                ON CREATE SET
+                    n.uuid=$new_uuid,
+                    n.graph_id=$graph_id,
+                    n.name=$name,
+                    n.name_lower=$name_lower,
+                    n.entity_type=$entity_type,
+                    n.summary=$summary,
+                    n.attributes_json=$attributes_json,
+                    n.embedding_json=$embedding_json,
+                    n.created_at=$created_at
+                ON MATCH SET
+                    n.attributes_json=$attributes_json,
+                    n.embedding_json=$embedding_json,
+                    n.entity_type=CASE WHEN n.entity_type IS NULL OR n.entity_type='' THEN $entity_type ELSE n.entity_type END,
+                    n.summary=CASE WHEN n.summary IS NULL OR n.summary='' THEN $summary ELSE n.summary END
+                RETURN n.uuid AS uuid
+                """
+                rows = self._rows(
+                    self._execute(
+                        merge_q,
+                        {
+                            "entity_key": entity_key,
+                            "new_uuid": new_uuid,
+                            "graph_id": graph_id,
+                            "name": ename,
+                            "name_lower": ename.lower(),
+                            "entity_type": etype,
+                            "summary": summary,
+                            "attributes_json": attrs,
+                            "embedding_json": embedding_json,
+                            "created_at": now,
+                        },
+                    )
+                )
+                actual_uuid = (rows[0].get("uuid") if rows else None) or new_uuid
+                entity_uuid_map[ename.lower()] = actual_uuid
+
+            for idx, relation in enumerate(relations):
+                source_uuid = entity_uuid_map.get(str(relation.get("source", "")).lower())
+                target_uuid = entity_uuid_map.get(str(relation.get("target", "")).lower())
+                if not source_uuid or not target_uuid:
+                    continue
+                r_uuid = str(uuid.uuid4())
+                r_type = relation.get("type", "RELATED_TO")
+                fact = relation.get("fact", "")
+                fact_embedding_json = json.dumps(
+                    relation_embeddings[idx] if idx < len(relation_embeddings) else []
+                )
+
+                self._execute(
+                    """
+                    MATCH (src:Entity), (tgt:Entity)
+                    WHERE src.uuid=$source_uuid AND tgt.uuid=$target_uuid
+                    CREATE (src)-[:RELATION {
+                        uuid: $relation_uuid,
+                        graph_id: $graph_id,
+                        name: $relation_type,
+                        fact: $fact,
+                        fact_embedding_json: $fact_embedding_json,
+                        attributes_json: $attributes_json,
+                        episode_ids_json: $episode_ids_json,
+                        created_at: $created_at,
+                        valid_at: NULL,
+                        invalid_at: NULL,
+                        expired_at: NULL
+                    }]->(tgt)
+                    """,
+                    {
+                        "source_uuid": source_uuid,
+                        "target_uuid": target_uuid,
+                        "relation_uuid": r_uuid,
+                        "graph_id": graph_id,
+                        "relation_type": r_type,
+                        "fact": fact,
+                        "fact_embedding_json": fact_embedding_json,
+                        "attributes_json": "{}",
+                        "episode_ids_json": json.dumps([episode_id]),
+                        "created_at": now,
+                    },
+                )
+
+        return episode_id
+
+    def add_text_batch(
+        self,
+        graph_id: str,
+        chunks: List[str],
+        batch_size: int = 3,
+        progress_callback: Optional[Callable] = None,
+    ) -> List[str]:
+        episode_ids: List[str] = []
+        total = max(len(chunks), 1)
+        for idx, chunk in enumerate(chunks):
+            if not chunk or not chunk.strip():
+                continue
+            episode_ids.append(self.add_text(graph_id, chunk))
+            if progress_callback:
+                progress_callback((idx + 1) / total)
+        return episode_ids
+
+    def wait_for_processing(
+        self,
+        episode_ids: List[str],
+        progress_callback: Optional[Callable] = None,
+        timeout: int = 600,
+    ) -> None:
+        # Synchronous backend; preserved for API compatibility.
+        if progress_callback:
+            progress_callback(1.0)
+
+    def _entity_row_to_dict(self, row: Dict[str, Any]) -> Dict[str, Any]:
+        attrs_json = row.get("attributes_json") or "{}"
+        try:
+            attrs = json.loads(attrs_json)
+        except Exception:
+            attrs = {}
+        entity_type = row.get("entity_type") or ""
+        labels = [entity_type] if entity_type and entity_type != "Entity" else []
+        return {
+            "uuid": row.get("uuid", ""),
+            "name": row.get("name", ""),
+            "labels": labels,
+            "summary": row.get("summary", ""),
+            "attributes": attrs,
+            "created_at": row.get("created_at"),
+        }
+
+    def _edge_row_to_dict(self, row: Dict[str, Any]) -> Dict[str, Any]:
+        attrs_json = row.get("attributes_json") or "{}"
+        try:
+            attrs = json.loads(attrs_json)
+        except Exception:
+            attrs = {}
+        episode_ids_json = row.get("episode_ids_json") or "[]"
+        try:
+            episode_ids = json.loads(episode_ids_json)
+        except Exception:
+            episode_ids = []
+        if not isinstance(episode_ids, list):
+            episode_ids = [str(episode_ids)]
+        return {
+            "uuid": row.get("uuid", ""),
+            "name": row.get("name", ""),
+            "fact": row.get("fact", ""),
+            "source_node_uuid": row.get("src_uuid", ""),
+            "target_node_uuid": row.get("tgt_uuid", ""),
+            "attributes": attrs,
+            "fact_embedding_json": row.get("fact_embedding_json"),
+            "created_at": row.get("created_at"),
+            "valid_at": row.get("valid_at"),
+            "invalid_at": row.get("invalid_at"),
+            "expired_at": row.get("expired_at"),
+            "episode_ids": episode_ids,
+        }
+
+    def get_all_nodes(self, graph_id: str, limit: int = 2000) -> List[Dict[str, Any]]:
+        rows = self._rows(
+            self._execute(
+                f"""
+                MATCH (n:Entity)
+                WHERE n.graph_id={self._q(graph_id)}
+                RETURN n.uuid AS uuid, n.name AS name, n.entity_type AS entity_type,
+                       n.summary AS summary, n.attributes_json AS attributes_json,
+                       n.created_at AS created_at
+                ORDER BY n.created_at DESC
+                LIMIT {int(limit)}
+                """
+            )
+        )
+        return [self._entity_row_to_dict(row) for row in rows]
+
+    def get_node(self, uuid_value: str) -> Optional[Dict[str, Any]]:
+        rows = self._rows(
+            self._execute(
+                f"""
+                MATCH (n:Entity) WHERE n.uuid={self._q(uuid_value)}
+                RETURN n.uuid AS uuid, n.name AS name, n.entity_type AS entity_type,
+                       n.summary AS summary, n.attributes_json AS attributes_json,
+                       n.created_at AS created_at
+                LIMIT 1
+                """
+            )
+        )
+        if not rows:
+            return None
+        return self._entity_row_to_dict(rows[0])
+
+    def get_node_edges(self, node_uuid: str) -> List[Dict[str, Any]]:
+        rows = self._rows(
+            self._execute(
+                f"""
+                MATCH (src:Entity)-[r:RELATION]->(tgt:Entity)
+                WHERE src.uuid={self._q(node_uuid)} OR tgt.uuid={self._q(node_uuid)}
+                RETURN r.uuid AS uuid, r.name AS name, r.fact AS fact,
+                       src.uuid AS src_uuid, tgt.uuid AS tgt_uuid,
+                       r.fact_embedding_json AS fact_embedding_json,
+                       r.attributes_json AS attributes_json, r.episode_ids_json AS episode_ids_json,
+                       r.created_at AS created_at, r.valid_at AS valid_at,
+                       r.invalid_at AS invalid_at, r.expired_at AS expired_at
+                """
+            )
+        )
+        return [self._edge_row_to_dict(row) for row in rows]
+
+    def get_nodes_by_label(self, graph_id: str, label: str) -> List[Dict[str, Any]]:
+        rows = self._rows(
+            self._execute(
+                f"""
+                MATCH (n:Entity)
+                WHERE n.graph_id={self._q(graph_id)} AND n.entity_type={self._q(label)}
+                RETURN n.uuid AS uuid, n.name AS name, n.entity_type AS entity_type,
+                       n.summary AS summary, n.attributes_json AS attributes_json,
+                       n.created_at AS created_at
+                """
+            )
+        )
+        return [self._entity_row_to_dict(row) for row in rows]
+
+    def get_all_edges(self, graph_id: str) -> List[Dict[str, Any]]:
+        rows = self._rows(
+            self._execute(
+                f"""
+                MATCH (src:Entity)-[r:RELATION]->(tgt:Entity)
+                WHERE r.graph_id={self._q(graph_id)}
+                RETURN r.uuid AS uuid, r.name AS name, r.fact AS fact,
+                       src.uuid AS src_uuid, tgt.uuid AS tgt_uuid,
+                       r.fact_embedding_json AS fact_embedding_json,
+                       r.attributes_json AS attributes_json, r.episode_ids_json AS episode_ids_json,
+                       r.created_at AS created_at, r.valid_at AS valid_at,
+                       r.invalid_at AS invalid_at, r.expired_at AS expired_at
+                ORDER BY r.created_at DESC
+                """
+            )
+        )
+        return [self._edge_row_to_dict(row) for row in rows]
+
+    def search(
+        self,
+        graph_id: str,
+        query: str,
+        limit: int = 10,
+        scope: str = "edges",
+    ):
+        result = {"edges": [], "nodes": [], "query": query}
+        query_vec: List[float] = []
+        try:
+            query_vec = self._embedding.embed(query)
+        except Exception:
+            query_vec = []
+
+        if scope in ("edges", "both"):
+            scored_edges = []
+            for edge in self.get_all_edges(graph_id):
+                text = f"{edge.get('name', '')} {edge.get('fact', '')}"
+                key_score = self._keyword_score(text, query)
+                emb_json = edge.get("fact_embedding_json")
+                vec = []
+                if emb_json:
+                    try:
+                        vec = json.loads(emb_json)
+                    except Exception:
+                        vec = []
+                vec_score = self._cosine(query_vec, vec)
+                score = 0.7 * vec_score + 0.3 * key_score
+                scored_edges.append((score, edge))
+            scored_edges.sort(key=lambda x: x[0], reverse=True)
+            for score, edge in scored_edges[:limit]:
+                item = dict(edge)
+                item["score"] = score
+                result["edges"].append(item)
+
+        if scope in ("nodes", "both"):
+            scored_nodes = []
+            rows = self._rows(
+                self._execute(
+                    f"""
+                    MATCH (n:Entity) WHERE n.graph_id={self._q(graph_id)}
+                    RETURN n.uuid AS uuid, n.name AS name, n.entity_type AS entity_type,
+                           n.summary AS summary, n.attributes_json AS attributes_json,
+                           n.embedding_json AS embedding_json, n.created_at AS created_at
+                    """
+                )
+            )
+            for row in rows:
+                node = self._entity_row_to_dict(row)
+                text = f"{node.get('name', '')} {node.get('summary', '')}"
+                key_score = self._keyword_score(text, query)
+                vec = []
+                emb_json = row.get("embedding_json")
+                if emb_json:
+                    try:
+                        vec = json.loads(emb_json)
+                    except Exception:
+                        vec = []
+                vec_score = self._cosine(query_vec, vec)
+                score = 0.7 * vec_score + 0.3 * key_score
+                scored_nodes.append((score, node))
+            scored_nodes.sort(key=lambda x: x[0], reverse=True)
+            for score, node in scored_nodes[:limit]:
+                item = dict(node)
+                item["score"] = score
+                result["nodes"].append(item)
+
+        return result
+
+    def get_graph_info(self, graph_id: str) -> Dict[str, Any]:
+        node_rows = self._rows(
+            self._execute(
+                f"MATCH (n:Entity) WHERE n.graph_id={self._q(graph_id)} RETURN count(n) AS cnt"
+            )
+        )
+        edge_rows = self._rows(
+            self._execute(
+                f"MATCH (src:Entity)-[r:RELATION]->(tgt:Entity) WHERE r.graph_id={self._q(graph_id)} RETURN count(r) AS cnt"
+            )
+        )
+        type_rows = self._rows(
+            self._execute(
+                f"""
+                MATCH (n:Entity)
+                WHERE n.graph_id={self._q(graph_id)} AND n.entity_type IS NOT NULL AND n.entity_type <> ''
+                RETURN DISTINCT n.entity_type AS lbl
+                """
+            )
+        )
+        return {
+            "graph_id": graph_id,
+            "node_count": (node_rows[0].get("cnt", 0) if node_rows else 0),
+            "edge_count": (edge_rows[0].get("cnt", 0) if edge_rows else 0),
+            "entity_types": [row.get("lbl") for row in type_rows if row.get("lbl")],
+        }
+
+    def get_graph_data(self, graph_id: str) -> Dict[str, Any]:
+        nodes = self.get_all_nodes(graph_id)
+        edge_rows = self._rows(
+            self._execute(
+                f"""
+                MATCH (src:Entity)-[r:RELATION]->(tgt:Entity)
+                WHERE r.graph_id={self._q(graph_id)}
+                RETURN r.uuid AS uuid, r.name AS name, r.fact AS fact,
+                       src.uuid AS src_uuid, tgt.uuid AS tgt_uuid,
+                       src.name AS src_name, tgt.name AS tgt_name,
+                       r.fact_embedding_json AS fact_embedding_json,
+                       r.attributes_json AS attributes_json, r.episode_ids_json AS episode_ids_json,
+                       r.created_at AS created_at, r.valid_at AS valid_at,
+                       r.invalid_at AS invalid_at, r.expired_at AS expired_at
+                """
+            )
+        )
+        edges: List[Dict[str, Any]] = []
+        for row in edge_rows:
+            edge = self._edge_row_to_dict(row)
+            edge["fact_type"] = edge["name"]
+            edge["source_node_name"] = row.get("src_name") or ""
+            edge["target_node_name"] = row.get("tgt_name") or ""
+            edge["episodes"] = edge.get("episode_ids", [])
+            edges.append(edge)
+        return {
+            "graph_id": graph_id,
+            "nodes": nodes,
+            "edges": edges,
+            "node_count": len(nodes),
+            "edge_count": len(edges),
+        }

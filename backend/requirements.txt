@@ -15,7 +15,11 @@ openai>=1.0.0
 # HTTP client for Ollama embedding API
 requests>=2.28.0
 
-# ============= Neo4j Graph Database =============
+# ============= Embedded Graph Database (Kuzu) =============
+kuzu
+
+# Compatibility boundary: camel-oasis may import Neo4j visualization modules.
+# We keep the driver installed, but Neo4j server usage is disabled in this app.
 neo4j>=5.15.0
 
 # ============= OASIS 社交媒体模拟 =============

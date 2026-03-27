@@ -157,6 +157,12 @@ def init_logging_for_simulation(simulation_dir: str):
 
 from action_logger import SimulationLogManager, PlatformActionLogger
 
+# Compatibility boundary for camel-oasis:
+# optional visualization codepaths may import/use Neo4j internals.
+if os.environ.get("OASIS_DISABLE_NEO4J_VISUALIZATION", "true").lower() == "true":
+    os.environ.setdefault("OASIS_ENABLE_NEO4J_VISUALIZATION", "false")
+    os.environ.setdefault("CAMEL_OASIS_DISABLE_NEO4J", "true")
+
 try:
     from camel.models import ModelFactory
     from camel.types import ModelPlatformType

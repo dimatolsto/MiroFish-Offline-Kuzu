@@ -1,5 +1,5 @@
 """
-Graph memory update service that processes agent activities and updates them to Neo4j Graph.
+Graph memory update service that processes agent activities and updates them to Kuzu Graph.
 
 Replaces zep_graph_memory_updater.py — Zep client replaced by GraphStorage.
 """
@@ -175,7 +175,7 @@ class AgentActivity:
 
 class GraphMemoryUpdater:
     """
-    Graph memory update service (via GraphStorage / Neo4j)
+    Graph memory update service (via GraphStorage / Kuzu)
 
     Monitors simulation action logs and sends agent activities to the graph in real-time.
     Batches activities by platform, accumulating BATCH_SIZE activities before sending each batch.

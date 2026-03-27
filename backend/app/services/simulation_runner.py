@@ -434,6 +434,12 @@ class SimulationRunner:
             env = os.environ.copy()
             env['PYTHONUTF8'] = '1'  # Python 3.7+ support, make all open() use UTF-8 by default
             env['PYTHONIOENCODING'] = 'utf-8'  # Ensure stdout/stderr use UTF-8
+            # camel-oasis boundary case:
+            # Keep Neo4j-based visualization disabled when using embedded Kuzu storage.
+            if Config.OASIS_DISABLE_NEO4J_VISUALIZATION:
+                env['OASIS_DISABLE_NEO4J_VISUALIZATION'] = 'true'
+                env['OASIS_ENABLE_NEO4J_VISUALIZATION'] = 'false'
+                env['CAMEL_OASIS_DISABLE_NEO4J'] = 'true'
             
             # Set working directory to simulation directory (database files etc. will be generated here)
             # Use start_new_session=True to create new process group, ensuring all child processes can be terminated via os.killpg
@@ -1763,4 +1769,3 @@ class SimulationRunner:
             results = results[:limit]
         
         return results
-

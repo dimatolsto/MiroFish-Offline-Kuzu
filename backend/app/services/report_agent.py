@@ -1,6 +1,6 @@
 """
 Report Agent Service
-Generate simulated reports using ReACT pattern (via GraphStorage / Neo4j)
+Generate simulated reports using ReACT pattern (via GraphStorage / Kuzu)
 
 Features:
 1. Generate reports based on simulation requirements and graph information
