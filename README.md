@@ -88,6 +88,8 @@ pip install -r requirements.txt
 python run.py
 ```
 
+`.venv/` is intentionally gitignored and should remain local. The embedded Kuzu database at `backend/uploads/kuzu/` is also gitignored, so local graph data is not pushed to the repo.
+
 **3. Run frontend**
 
 ```bash
@@ -114,6 +116,10 @@ KUZU_DB_PATH=./backend/uploads/kuzu/mirofish.kuzu
 # Embeddings
 EMBEDDING_MODEL=embeddinggemma:300m
 EMBEDDING_BASE_URL=http://127.0.0.1:11434
+
+# Hybrid search weights (vector + BM25s)
+SEARCH_VECTOR_WEIGHT=0.7
+SEARCH_KEYWORD_WEIGHT=0.3
 
 # OASIS / CAMEL runtime
 OPENAI_API_KEY=ollama
@@ -162,7 +168,7 @@ This fork introduces a clean abstraction layer between the application and the g
 
 - `GraphStorage` is an abstract interface — swap Kuzu for any other graph DB by implementing one class
 - Dependency injection via Flask `app.extensions` — no global singletons
-- Hybrid search: 0.7 × vector similarity + 0.3 × BM25 keyword search
+- Hybrid search: 0.7 × vector similarity + 0.3 × BM25s keyword search
 - Synchronous NER/RE extraction via local LLM (replaces Zep's async episodes)
 - All original dataclasses and LLM tools (InsightForge, Panorama, Agent Interviews) preserved
 

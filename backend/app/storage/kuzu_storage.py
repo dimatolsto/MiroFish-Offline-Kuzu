@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional
 
 from ..config import Config
+from ..utils.bm25_utils import BM25Ranker, normalize_score_map
 from .embedding_service import EmbeddingService
 from .graph_storage import GraphStorage
 from .ner_extractor import NERExtractor
@@ -59,6 +60,8 @@ class KuzuStorage(GraphStorage):
         self._db = kuzu.Database(self._db_path)
         self._conn_local = threading.local()
         self._write_lock = threading.RLock()
+        self._cache_lock = threading.RLock()
+        self._bm25_cache: Dict[tuple[str, str], BM25Ranker] = {}
 
         self._embedding = embedding_service or EmbeddingService()
         self._ner = ner_extractor or NERExtractor()
@@ -140,19 +143,50 @@ class KuzuStorage(GraphStorage):
             return 0.0
         return dot / (norm_a * norm_b)
 
-    @staticmethod
-    def _keyword_score(text: str, query: str) -> float:
-        if not text:
-            return 0.0
-        text_l = text.lower()
-        query_l = query.lower()
-        if query_l in text_l:
-            return 1.0
-        tokens = [tok for tok in query_l.replace(",", " ").split() if tok]
-        if not tokens:
-            return 0.0
-        hits = sum(1 for tok in tokens if tok in text_l)
-        return hits / max(len(tokens), 1)
+    def _get_hybrid_weights(self) -> tuple[float, float]:
+        default_vector = 0.7
+        default_keyword = 0.3
+
+        try:
+            vector_weight = float(Config.SEARCH_VECTOR_WEIGHT)
+            keyword_weight = float(Config.SEARCH_KEYWORD_WEIGHT)
+        except (TypeError, ValueError):
+            return default_vector, default_keyword
+
+        if not math.isfinite(vector_weight) or not math.isfinite(keyword_weight):
+            return default_vector, default_keyword
+        if vector_weight < 0 or keyword_weight < 0:
+            return default_vector, default_keyword
+
+        total = vector_weight + keyword_weight
+        if total <= 0:
+            return default_vector, default_keyword
+
+        return vector_weight / total, keyword_weight / total
+
+    def _invalidate_bm25_cache(self, graph_id: str) -> None:
+        with self._cache_lock:
+            for cache_key in list(self._bm25_cache.keys()):
+                if cache_key[0] == graph_id:
+                    self._bm25_cache.pop(cache_key, None)
+
+    def _get_or_build_bm25_ranker(
+        self,
+        graph_id: str,
+        scope: str,
+        doc_ids: List[str],
+        documents: List[str],
+    ) -> BM25Ranker:
+        cache_key = (graph_id, scope)
+        with self._cache_lock:
+            cached = self._bm25_cache.get(cache_key)
+            if cached is not None and cached.doc_ids == doc_ids:
+                return cached
+
+        ranker = BM25Ranker(doc_ids=doc_ids, documents=documents)
+        with self._cache_lock:
+            self._bm25_cache[cache_key] = ranker
+        return ranker
 
     def _ensure_schema(self):
         schema_queries = [
@@ -240,6 +274,7 @@ class KuzuStorage(GraphStorage):
             self._execute(f"MATCH (e:Episode) WHERE e.graph_id={self._q(graph_id)} DELETE e")
             self._execute(f"MATCH (n:Entity) WHERE n.graph_id={self._q(graph_id)} DELETE n")
             self._execute(f"MATCH (g:Graph) WHERE g.graph_id={self._q(graph_id)} DELETE g")
+            self._invalidate_bm25_cache(graph_id)
 
     def set_ontology(self, graph_id: str, ontology: Dict[str, Any]) -> None:
         ontology_json = json.dumps(ontology, ensure_ascii=False)
@@ -401,6 +436,8 @@ class KuzuStorage(GraphStorage):
                         "created_at": now,
                     },
                 )
+
+            self._invalidate_bm25_cache(graph_id)
 
         return episode_id
 
@@ -565,6 +602,7 @@ class KuzuStorage(GraphStorage):
         scope: str = "edges",
     ):
         result = {"edges": [], "nodes": [], "query": query}
+        vector_weight, keyword_weight = self._get_hybrid_weights()
         query_vec: List[float] = []
         try:
             query_vec = self._embedding.embed(query)
@@ -572,10 +610,23 @@ class KuzuStorage(GraphStorage):
             query_vec = []
 
         if scope in ("edges", "both"):
+            all_edges = self.get_all_edges(graph_id)
+            edge_doc_ids = [edge.get("uuid", "") for edge in all_edges]
+            edge_docs = [
+                f"{edge.get('name', '')} {edge.get('fact', '')}".strip() for edge in all_edges
+            ]
+            edge_ranker = self._get_or_build_bm25_ranker(
+                graph_id=graph_id,
+                scope="edges",
+                doc_ids=edge_doc_ids,
+                documents=edge_docs,
+            )
+            edge_keyword_scores = normalize_score_map(edge_ranker.score(query))
+
             scored_edges = []
-            for edge in self.get_all_edges(graph_id):
-                text = f"{edge.get('name', '')} {edge.get('fact', '')}"
-                key_score = self._keyword_score(text, query)
+            for edge in all_edges:
+                edge_uuid = edge.get("uuid", "")
+                key_score = edge_keyword_scores.get(edge_uuid, 0.0)
                 emb_json = edge.get("fact_embedding_json")
                 vec = []
                 if emb_json:
@@ -584,7 +635,7 @@ class KuzuStorage(GraphStorage):
                     except Exception:
                         vec = []
                 vec_score = self._cosine(query_vec, vec)
-                score = 0.7 * vec_score + 0.3 * key_score
+                score = (vector_weight * vec_score) + (keyword_weight * key_score)
                 scored_edges.append((score, edge))
             scored_edges.sort(key=lambda x: x[0], reverse=True)
             for score, edge in scored_edges[:limit]:
@@ -604,10 +655,28 @@ class KuzuStorage(GraphStorage):
                     """
                 )
             )
+            node_docs: List[str] = []
+            node_doc_ids: List[str] = []
+            normalized_nodes: List[Dict[str, Any]] = []
             for row in rows:
                 node = self._entity_row_to_dict(row)
-                text = f"{node.get('name', '')} {node.get('summary', '')}"
-                key_score = self._keyword_score(text, query)
+                normalized_nodes.append({"node": node, "row": row})
+                node_doc_ids.append(node.get("uuid", ""))
+                node_docs.append(f"{node.get('name', '')} {node.get('summary', '')}".strip())
+
+            node_ranker = self._get_or_build_bm25_ranker(
+                graph_id=graph_id,
+                scope="nodes",
+                doc_ids=node_doc_ids,
+                documents=node_docs,
+            )
+            node_keyword_scores = normalize_score_map(node_ranker.score(query))
+
+            for entry in normalized_nodes:
+                node = entry["node"]
+                row = entry["row"]
+                node_uuid = node.get("uuid", "")
+                key_score = node_keyword_scores.get(node_uuid, 0.0)
                 vec = []
                 emb_json = row.get("embedding_json")
                 if emb_json:
@@ -616,7 +685,7 @@ class KuzuStorage(GraphStorage):
                     except Exception:
                         vec = []
                 vec_score = self._cosine(query_vec, vec)
-                score = 0.7 * vec_score + 0.3 * key_score
+                score = (vector_weight * vec_score) + (keyword_weight * key_score)
                 scored_nodes.append((score, node))
             scored_nodes.sort(key=lambda x: x[0], reverse=True)
             for score, node in scored_nodes[:limit]:

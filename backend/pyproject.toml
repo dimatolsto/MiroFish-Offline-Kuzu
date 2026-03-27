@@ -18,6 +18,7 @@ dependencies = [
     
     # Embedded graph database
     "kuzu",
+    "bm25s",
     # Compatibility boundary: camel-oasis visualization path may import neo4j
     "neo4j>=5.15.0",
     

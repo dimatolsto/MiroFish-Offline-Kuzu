@@ -17,6 +17,7 @@ requests>=2.28.0
 
 # ============= Embedded Graph Database (Kuzu) =============
 kuzu
+bm25s
 
 # Compatibility boundary: camel-oasis may import Neo4j visualization modules.
 # We keep the driver installed, but Neo4j server usage is disabled in this app.

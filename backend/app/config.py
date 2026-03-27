@@ -17,6 +17,14 @@ else:
     load_dotenv(override=True)
 
 
+def _float_env(key: str, default: float) -> float:
+    raw = os.environ.get(key, str(default))
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return default
+
+
 class Config:
     """Flask configuration class"""
 
@@ -45,6 +53,10 @@ class Config:
     # Embedding configuration
     EMBEDDING_MODEL = os.environ.get('EMBEDDING_MODEL', 'nomic-embed-text')
     EMBEDDING_BASE_URL = os.environ.get('EMBEDDING_BASE_URL', 'http://localhost:11434')
+
+    # Hybrid search scoring weights
+    SEARCH_VECTOR_WEIGHT = _float_env('SEARCH_VECTOR_WEIGHT', 0.7)
+    SEARCH_KEYWORD_WEIGHT = _float_env('SEARCH_KEYWORD_WEIGHT', 0.3)
 
     # File upload configuration
     MAX_CONTENT_LENGTH = 50 * 1024 * 1024  # 50MB

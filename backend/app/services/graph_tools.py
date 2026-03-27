@@ -14,6 +14,7 @@ import json
 from typing import Dict, Any, List, Optional
 from dataclasses import dataclass, field
 
+from ..utils.bm25_utils import BM25Ranker, normalize_score_map
 from ..utils.logger import get_logger
 from ..utils.llm_client import LLMClient
 from ..storage import GraphStorage
@@ -503,7 +504,7 @@ class GraphToolsService:
         scope: str = "edges"
     ) -> SearchResult:
         """
-        Local keyword matching search (fallback approach)
+        Local BM25 keyword search (fallback approach)
         """
         logger.info(f"Using local search: query={query[:30]}...")
 
@@ -511,30 +512,22 @@ class GraphToolsService:
         edges_result = []
         nodes_result = []
 
-        query_lower = query.lower()
-        keywords = [w.strip() for w in query_lower.replace(',', ' ').replace('，', ' ').split() if len(w.strip()) > 1]
-
-        def match_score(text: str) -> int:
-            if not text:
-                return 0
-            text_lower = text.lower()
-            if query_lower in text_lower:
-                return 100
-            score = 0
-            for keyword in keywords:
-                if keyword in text_lower:
-                    score += 10
-            return score
-
         try:
             if scope in ["edges", "both"]:
                 all_edges = self.storage.get_all_edges(graph_id)
+                edge_ids = [edge.get("uuid", "") for edge in all_edges]
+                edge_docs = [
+                    f"{edge.get('name', '')} {edge.get('fact', '')}".strip()
+                    for edge in all_edges
+                ]
+                edge_ranker = BM25Ranker(doc_ids=edge_ids, documents=edge_docs)
+                edge_scores = normalize_score_map(edge_ranker.score(query))
+
                 scored_edges = []
                 for edge in all_edges:
-                    score = match_score(edge.get("fact", "")) + match_score(edge.get("name", ""))
+                    score = edge_scores.get(edge.get("uuid", ""), 0.0)
                     if score > 0:
                         scored_edges.append((score, edge))
-
                 scored_edges.sort(key=lambda x: x[0], reverse=True)
 
                 for score, edge in scored_edges[:limit]:
@@ -551,12 +544,19 @@ class GraphToolsService:
 
             if scope in ["nodes", "both"]:
                 all_nodes = self.storage.get_all_nodes(graph_id)
+                node_ids = [node.get("uuid", "") for node in all_nodes]
+                node_docs = [
+                    f"{node.get('name', '')} {node.get('summary', '')}".strip()
+                    for node in all_nodes
+                ]
+                node_ranker = BM25Ranker(doc_ids=node_ids, documents=node_docs)
+                node_scores = normalize_score_map(node_ranker.score(query))
+
                 scored_nodes = []
                 for node in all_nodes:
-                    score = match_score(node.get("name", "")) + match_score(node.get("summary", ""))
+                    score = node_scores.get(node.get("uuid", ""), 0.0)
                     if score > 0:
                         scored_nodes.append((score, node))
-
                 scored_nodes.sort(key=lambda x: x[0], reverse=True)
 
                 for score, node in scored_nodes[:limit]:
